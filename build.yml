@@ -1,0 +1,37 @@
+name: build
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar
+        shell: bash
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DAPP_VERSION=${GITHUB_REF_NAME#v}
+          cmake --build build --config Release --parallel
+      - name: Instalador Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$($env:GITHUB_REF_NAME.TrimStart('v'))" installer\windows.iss
+      - name: Instalador Mac
+        if: runner.os == 'macOS'
+        run: |
+          A=build/HuecoFX_artefacts/Release
+          mkdir -p root/VST3 root/Components dist
+          cp -R $A/VST3/HuecoFX.vst3 root/VST3/
+          cp -R $A/AU/HuecoFX.component root/Components/
+          pkgbuild --root root --identifier com.alvaro.huecofx --version ${GITHUB_REF_NAME#v} \
+            --install-location /Library/Audio/Plug-Ins dist/HuecoFX-${GITHUB_REF_NAME#v}-Mac.pkg
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
