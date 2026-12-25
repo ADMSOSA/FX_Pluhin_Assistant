@@ -1,14 +1,16 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 using namespace juce;
 
-static const char* fxNames[] = { "Reverse Reverb", "Reverse", "Stutter", "Delay Throw" };
-static const Colour fxColours[] = { Colour(0xff9b5cff), Colour(0xffff4d6d), Colour(0xffffc233), Colour(0xff2ed3b7) };
+static const char* fxNames[] = { "Reverse Reverb", "Reverse", "Stutter", "Delay Throw", "Tape Stop", "Reverb Throw", "Telefono" };
+static const Colour fxColours[] = { Colour(0xff9b5cff), Colour(0xffff4d6d), Colour(0xffffc233), Colour(0xff2ed3b7), Colour(0xff4d9dff), Colour(0xffff8a3d), Colour(0xff8bd450) };
 struct Mark { int start, end, type; };
 
 class Proc : public AudioProcessor {
 public:
     AudioProcessorValueTreeState params;
-    std::vector<float> rec, fx;
+    std::vector<float> rec, fx, wet, keep;
+    std::atomic<int> first { 0 };
+    float gateGain = 1.0f, env = 0.0f;
     std::vector<Mark> marks;
     SpinLock lock;
     std::atomic<int> length { 0 }, playPos { 0 };
@@ -26,7 +28,8 @@ public:
         return { f("mix", "Cantidad", 0, 1, 0.6f), f("fb", "Feedback", 0.1f, 0.85f, 0.5f),
                  f("size", "Espacio", 0, 1, 0.7f), f("sens", "Umbral dB", -60, -15, -38),
                  std::make_unique<AudioParameterChoice>(ParameterID { "div", 1 }, "Ritmo",
-                     StringArray { "1/4", "1/8", "1/8T", "1/16" }, 1) };
+                     StringArray { "1/4", "1/8", "1/8T", "1/16" }, 1),
+                 std::make_unique<AudioParameterBool>(ParameterID { "gate", 1 }, "Gate", false) };
     }
     float val(const char* id) { return params.getRawParameterValue(id)->load(); }
 
@@ -45,28 +48,42 @@ public:
         const int start = (int) *t, n = buf.getNumSamples(), chans = buf.getNumChannels();
         playPos = start;
         if (capturing) {
+            first = jmin(first.load(), start);
             for (int i = 0; i < n && start + i < (int) rec.size(); ++i)
                 rec[(size_t) (start + i)] = buf.getSample(0, i);
             length = jmax(length.load(), jmin(start + n, (int) rec.size()));
             return;
         }
+        if (val("gate") > 0.5f) {
+            const float thr = Decibels::decibelsToGain(val("sens"));
+            const float rel = std::exp(-1.0f / (float) (sr * 0.12)), att = 1.0f - std::exp(-1.0f / (float) (sr * 0.003));
+            for (int i = 0; i < n; ++i) {
+                env = jmax(std::abs(buf.getSample(0, i)), env * rel);
+                gateGain += att * ((env > thr ? 1.0f : 0.02f) - gateGain);
+                for (int c = 0; c < chans; ++c) buf.setSample(c, i, buf.getSample(c, i) * gateGain);
+            }
+        }
         const SpinLock::ScopedTryLockType sl(lock);
         if (! sl.isLocked()) return;
         const float mix = val("mix");
-        for (int i = 0; i < n && start + i < (int) fx.size(); ++i)
+        for (int i = 0; i < n && start + i < (int) fx.size(); ++i) {
+            const auto k = (size_t) (start + i);
             for (int c = 0; c < chans; ++c)
-                buf.addSample(c, i, fx[(size_t) (start + i)] * mix);
+                buf.setSample(c, i, buf.getSample(c, i) * keep[k] + wet[k] + fx[k] * mix);
+        }
     }
+
+    int beatLen() const { return (int) (sr * 60.0 / bpm); }
 
     // Genera la pista de efectos a partir de las marcas (hilo de interfaz)
     void render() {
-        const int len = length;
-        std::vector<float> out((size_t) len, 0.0f);
+        const int len = length, total = len > 0 ? len + beatLen() * 4 : 0;
+        std::vector<float> out((size_t) total, 0.0f), rp((size_t) total, 0.0f), kp((size_t) total, 1.0f);
         const int step = (int) (sr * 60.0 / bpm * std::array<double, 4> { 1.0, 0.5, 1.0 / 3.0, 0.25 }[(size_t) val("div")]);
         const float fb = val("fb");
         auto src = [&](int i) { return i >= 0 && i < len ? rec[(size_t) i] : 0.0f; };
         for (auto& m : marks) {
-            const int n = jmin(m.end, len) - m.start;
+            const int n = jmin(m.end, total) - m.start;
             if (n < 64 || step < 64) continue;
             std::vector<float> w((size_t) n, 0.0f);
             if (m.type == 0) {
@@ -85,6 +102,25 @@ public:
                     const float env = jmin(1.0f, jmin(j, k) / 128.0f);
                     w[(size_t) i] = src(m.end + j) * env * (0.25f + 0.75f * i / n);
                 }
+            } else if (m.type == 4) {
+                for (int i = 0; i < n; ++i) {
+                    const double u = (double) i / n, at = m.start + n * (u - u * u * 0.5);
+                    const int k = (int) at; const float f = (float) (at - k);
+                    w[(size_t) i] = (src(k) * (1 - f) + src(k + 1) * f) * (float) jmin(1.0, (1 - u) * 5);
+                }
+            } else if (m.type == 5) {
+                const int g = jmin(m.start, (int) (sr * 0.4));
+                std::vector<float> t((size_t) (g + n), 0.0f);
+                for (int i = 0; i < g; ++i) t[(size_t) i] = src(m.start - g + i);
+                Reverb rv; rv.setSampleRate(sr);
+                Reverb::Parameters p; p.roomSize = val("size"); p.wetLevel = 0.8f; p.dryLevel = 0.0f;
+                rv.setParameters(p); rv.processMono(t.data(), g + n);
+                std::copy(t.begin() + g, t.end(), w.begin());
+            } else if (m.type == 6) {
+                IIRFilter hp, lp;
+                hp.setCoefficients(IIRCoefficients::makeHighPass(sr, 500.0));
+                lp.setCoefficients(IIRCoefficients::makeLowPass(sr, 2800.0));
+                for (int i = 0; i < n; ++i) w[(size_t) i] = lp.processSingleSampleRaw(hp.processSingleSampleRaw(src(m.start + i))) * 1.5f;
             } else {
                 float gain = fb;
                 for (int at = 0; at < n; at += step, gain *= fb)
@@ -92,26 +128,50 @@ public:
                         w[(size_t) (at + i)] = src(m.start - step + i) * gain * jmin(1.0f, jmin(i, step - i) / 128.0f);
             }
             for (int i = 0; i < n; ++i)
-                out[(size_t) (m.start + i)] += w[(size_t) i] * jmin(1.0f, jmin(i, n - 1 - i) / 128.0f);
+{
+                const float fade = jmin(1.0f, jmin(i, n - 1 - i) / 128.0f);
+                const auto k = (size_t) (m.start + i);
+                if (m.type == 4 || m.type == 6) { kp[k] = jmin(kp[k], 1.0f - fade); rp[k] += w[(size_t) i] * fade; }
+                else out[k] += w[(size_t) i] * fade;
+            }
         }
         const SpinLock::ScopedLockType sl(lock);
-        fx.swap(out);
+        fx.swap(out); wet.swap(rp); keep.swap(kp);
     }
 
     void autoMark() {
-        const int hop = (int) (sr * 0.01), len = length, beat = (int) (sr * 60.0 / bpm);
-        const float thr = Decibels::decibelsToGain(val("sens"));
-        int lastVoice = 0, count = 0;
-        marks.clear();
-        for (int i = 0; i + hop <= len; i += hop) {
-            float e = 0; for (int j = 0; j < hop; ++j) e += rec[(size_t) (i + j)] * rec[(size_t) (i + j)];
-            if (std::sqrt(e / hop) < thr) continue;
-            const int gap = i - lastVoice;
-            if (gap > (int) (sr * 0.35)) {
-                marks.push_back({ i - jmin(gap, beat * 2), i, count++ % 3 });
-                if (lastVoice > 0 && gap >= beat * 4) marks.push_back({ lastVoice, lastVoice + beat * 2, 3 });
+        const int hop = (int) (sr * 0.01), len = length, beat = beatLen();
+        std::vector<float> e;
+        for (int i = first; i + hop <= len; i += hop) {
+            float sum = 0; for (int j = 0; j < hop; ++j) sum += rec[(size_t) (i + j)] * rec[(size_t) (i + j)];
+            e.push_back(std::sqrt(sum / hop));
+        }
+        if (e.empty()) return;
+        auto sorted = e; std::sort(sorted.begin(), sorted.end());
+        const float open = jmax(Decibels::decibelsToGain(val("sens")), sorted[sorted.size() / 10] * 2.5f);
+        std::vector<std::pair<int, int>> voice;
+        bool on = false; int from = 0;
+        for (int k = 0; k <= (int) e.size(); ++k) {
+            const float v = k < (int) e.size() ? e[(size_t) k] : 0.0f;
+            const int at = first + k * hop;
+            if (! on && v > open) { on = true; from = at; }
+            else if (on && v < open * 0.5f) {
+                on = false;
+                if (! voice.empty() && from - voice.back().second < (int) (sr * 0.18)) voice.back().second = at;
+                else if (at - from > (int) (sr * 0.08)) voice.push_back({ from, at });
             }
-            lastVoice = i + hop;
+        }
+        marks.clear();
+        for (size_t i = 0; i < voice.size(); ++i) {
+            const int a = voice[i].first, prev = i > 0 ? voice[i - 1].second : jmax(0, first - beat * 2);
+            const int gap = a - prev;
+            if (gap >= beat / 2)
+                marks.push_back({ jmax(prev, a - beat * (gap >= beat * 2 ? 2 : 1)), a, gap >= beat * 2 ? 0 : gap >= beat ? 1 : 2 });
+            const int end = voice[i].second;
+            if (i + 1 == voice.size())
+                marks.push_back({ jmax(a, end - beat), end, 4 });
+            else if (voice[i + 1].first - end >= beat * 4)
+                marks.push_back({ end, end + beat * 2, i % 2 == 0 ? 3 : 5 });
         }
         render();
     }
@@ -124,6 +184,7 @@ public:
         for (auto& m : marks) { s.writeInt(m.start); s.writeInt(m.end); s.writeInt(m.type); }
         s.writeInt(length);
         s.write(rec.data(), (size_t) length.load() * sizeof(float));
+        s.writeInt(first);
     }
     void setStateInformation(const void* data, int size) override {
         MemoryInputStream s(data, (size_t) size, false);
@@ -131,12 +192,13 @@ public:
         marks.clear();
         for (int i = s.readInt(); i > 0 && ! s.isExhausted(); --i) {
             const int a = s.readInt(), b = s.readInt(), t = s.readInt();
-            marks.push_back({ a, b, jlimit(0, 3, t) });
+            marks.push_back({ a, b, jlimit(0, 6, t) });
         }
         const int len = jmax(0, s.readInt());
         if ((size_t) len > rec.size()) rec.resize((size_t) len);
         s.read(rec.data(), len * (int) sizeof(float));
         length = len;
+        first = jlimit(0, len, s.readInt());
         render();
     }
 
@@ -153,34 +215,102 @@ public:
     void changeProgramName(int, const String&) override {}
 };
 
+struct Look : LookAndFeel_V4 {
+    Look() {
+        setColour(Slider::textBoxTextColourId, Colour(0xffc9c7d6));
+        setColour(Slider::textBoxOutlineColourId, Colours::transparentBlack);
+    }
+    void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider& s) override {
+        auto area = Rectangle<int>(x, y, w, h).toFloat();
+        const float r = jmin(area.getWidth(), area.getHeight()) * 0.5f - 5.0f;
+        const auto c = area.getCentre();
+        const float angle = a0 + pos * (a1 - a0);
+        const auto accent = s.findColour(Slider::rotarySliderFillColourId);
+        auto arc = [&](float to, Colour col, float width) {
+            Path p; p.addCentredArc(c.x, c.y, r, r, 0, a0, to, true);
+            g.setColour(col); g.strokePath(p, PathStrokeType(width, PathStrokeType::curved, PathStrokeType::rounded)); };
+        arc(a1, Colour(0xff0e0e13), 4.0f);
+        arc(angle, accent.withAlpha(0.25f), 9.0f);
+        arc(angle, accent, 3.0f);
+        auto body = Rectangle<float>(r * 1.6f, r * 1.6f).withCentre(c);
+        g.setColour(Colours::black.withAlpha(0.45f)); g.fillEllipse(body.translated(0, 4.0f));
+        g.setGradientFill(ColourGradient(Colour(0xff494954), c.x, body.getY(), Colour(0xff1c1c23), c.x, body.getBottom(), false));
+        g.fillEllipse(body);
+        g.setColour(Colours::white.withAlpha(0.12f)); g.drawEllipse(body.reduced(1.0f), 1.0f);
+        g.setColour(Colours::white);
+        g.drawLine(Line<float>(c.getPointOnCircumference(r * 0.3f, angle), c.getPointOnCircumference(r * 0.7f, angle)), 2.5f);
+    }
+    void drawButtonBackground(Graphics& g, Button& b, const Colour&, bool over, bool) override {
+        auto r = b.getLocalBounds().toFloat().reduced(1.0f);
+        const bool on = b.getToggleState();
+        auto col = b.findColour(on ? TextButton::buttonOnColourId : TextButton::buttonColourId);
+        g.setColour(col.withMultipliedBrightness(over ? 1.2f : 1.0f));
+        g.fillRoundedRectangle(r, r.getHeight() * 0.5f);
+        g.setColour(Colours::white.withAlpha(on ? 0.6f : 0.12f));
+        g.drawRoundedRectangle(r, r.getHeight() * 0.5f, 1.0f);
+    }
+};
+
 class Editor : public AudioProcessorEditor, private Timer {
     Proc& p;
-    TextButton capture { "1. Capturar" }, automatic { "2. Auto" }, clear { "Borrar todo" }, exportBtn { "Exportar WAV" };
-    TextButton fxBtn[4];
+    Look look;
+    TextButton btn[8], fxBtn[7];
     Slider knobs[5];
     Label labels[5];
     std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> att[5];
+    std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> gateAtt;
     std::unique_ptr<FileChooser> chooser;
-    Rectangle<int> wave { 20, 100, 760, 200 };
-    int selected = 0, dragFrom = -1;
+    std::vector<std::vector<Mark>> history;
+    Rectangle<int> wave { 30, 130, 840, 190 };
+    double viewStart = 0, viewLen = 441000;
+    int selected = 0, sel = -1, drag = 0, anchor = 0;
+    Mark orig {};
 
-    int toSample(int x) const { return (int) ((double) jlimit(0, wave.getWidth(), x - wave.getX()) / wave.getWidth() * p.length); }
-    float toX(int s) const { return wave.getX() + (float) wave.getWidth() * s / jmax(1, p.length.load()); }
+    float toX(int s) const { return (float) (wave.getX() + wave.getWidth() * (s - viewStart) / viewLen); }
+    int rawSample(int x) const { return jmax(0, (int) (viewStart + viewLen * (x - wave.getX()) / wave.getWidth())); }
+    int toSample(int x) const {
+        const int s = rawSample(x);
+        if (! btn[4].getToggleState()) return s;
+        const double grid = p.beatLen() / 4.0;
+        return (int) (std::round(s / grid) * grid);
+    }
+    void push() { history.push_back(p.marks); if (history.size() > 50) history.erase(history.begin()); }
+    void commit() { p.render(); repaint(); }
+    void fit() {
+        const int bar = p.beatLen() * 4, a = jmax(0, p.first.load() - bar);
+        viewStart = a; viewLen = jmax(bar * 2, p.length + bar - a);
+    }
+    void removeSelected() {
+        if (sel < 0 || sel >= (int) p.marks.size()) return;
+        push(); p.marks.erase(p.marks.begin() + sel); sel = -1; commit();
+    }
 
 public:
+    ~Editor() override { setLookAndFeel(nullptr); }
     Editor(Proc& proc) : AudioProcessorEditor(proc), p(proc) {
-        for (auto* b : { &capture, &automatic, &clear, &exportBtn }) addAndMakeVisible(b);
-        capture.setClickingTogglesState(true);
-        capture.setToggleState(p.capturing, dontSendNotification);
-        capture.setColour(TextButton::buttonOnColourId, Colours::red);
-        capture.onClick = [this] {
-            const bool on = capture.getToggleState();
-            if (on) { std::fill(p.rec.begin(), p.rec.end(), 0.0f); p.length = 0; p.marks.clear(); p.render(); }
+        setLookAndFeel(&look);
+        const char* texts[] = { "Capturar", "Auto", "Deshacer", "Borrar", "Iman", "Gate", "Ver todo", "Exportar" };
+        for (int i = 0; i < 8; ++i) {
+            btn[i].setButtonText(texts[i]);
+            btn[i].setColour(TextButton::buttonColourId, Colour(0xff2b2b35));
+            btn[i].setColour(TextButton::buttonOnColourId, i == 0 ? Colours::red : fxColours[0]);
+            addAndMakeVisible(btn[i]);
+        }
+        btn[0].setClickingTogglesState(true); btn[4].setClickingTogglesState(true); btn[5].setClickingTogglesState(true);
+        btn[0].setToggleState(p.capturing, dontSendNotification);
+        btn[4].setToggleState(true, dontSendNotification);
+        gateAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment>(p.params, "gate", btn[5]);
+        btn[0].onClick = [this] {
+            const bool on = btn[0].getToggleState();
+            if (on) { std::fill(p.rec.begin(), p.rec.end(), 0.0f); p.length = 0; p.first = (int) p.rec.size(); p.marks.clear(); history.clear(); sel = -1; p.render(); }
             p.capturing = on;
+            if (! on) { p.first = jmin(p.first.load(), p.length.load()); p.render(); fit(); }
         };
-        automatic.onClick = [this] { if (! p.capturing) p.autoMark(); repaint(); };
-        clear.onClick = [this] { p.marks.clear(); p.render(); repaint(); };
-        exportBtn.onClick = [this] {
+        btn[1].onClick = [this] { if (p.capturing) return; push(); p.autoMark(); sel = -1; };
+        btn[2].onClick = [this] { if (history.empty()) return; p.marks = history.back(); history.pop_back(); sel = -1; commit(); };
+        btn[3].onClick = [this] { if (sel >= 0) removeSelected(); else { push(); p.marks.clear(); commit(); } };
+        btn[6].onClick = [this] { fit(); };
+        btn[7].onClick = [this] {
             chooser = std::make_unique<FileChooser>("Guardar pista de FX", File(), "*.wav");
             chooser->launchAsync(FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting, [this](const FileChooser& fc) {
                 auto file = fc.getResult();
@@ -194,16 +324,19 @@ public:
                 AudioBuffer<float> b(1, (int) p.fx.size());
                 b.copyFrom(0, 0, p.fx.data(), b.getNumSamples());
                 b.applyGain(p.val("mix"));
+                b.addFrom(0, 0, p.wet.data(), b.getNumSamples());
                 w->writeFromAudioSampleBuffer(b, 0, b.getNumSamples());
             });
         };
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 7; ++i) {
             fxBtn[i].setButtonText(fxNames[i]);
-            fxBtn[i].setClickingTogglesState(true);
-            fxBtn[i].setRadioGroupId(1);
             fxBtn[i].setColour(TextButton::buttonColourId, fxColours[i].withAlpha(0.25f));
             fxBtn[i].setColour(TextButton::buttonOnColourId, fxColours[i]);
-            fxBtn[i].onClick = [this, i] { selected = i; };
+            fxBtn[i].onClick = [this, i] {
+                selected = i;
+                for (int k = 0; k < 7; ++k) fxBtn[k].setToggleState(k == i, dontSendNotification);
+                if (sel >= 0 && sel < (int) p.marks.size()) { push(); p.marks[(size_t) sel].type = i; commit(); }
+            };
             addAndMakeVisible(fxBtn[i]);
         }
         fxBtn[0].setToggleState(true, dontSendNotification);
@@ -212,60 +345,126 @@ public:
         for (int i = 0; i < 5; ++i) {
             knobs[i].setSliderStyle(Slider::RotaryHorizontalVerticalDrag);
             knobs[i].setTextBoxStyle(Slider::TextBoxBelow, false, 60, 18);
+            knobs[i].setColour(Slider::rotarySliderFillColourId, fxColours[i == 3 ? 3 : 0]);
             labels[i].setText(names[i], dontSendNotification);
             labels[i].setJustificationType(Justification::centred);
             addAndMakeVisible(knobs[i]); addAndMakeVisible(labels[i]);
             att[i] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment>(p.params, ids[i], knobs[i]);
             knobs[i].onDragEnd = [this] { p.render(); };
+            if (i < 4) {
+                knobs[i].textFromValueFunction = [i](double v) {
+                    return i == 3 ? String(roundToInt(v)) + " dB" : String(roundToInt(v * 100)) + " %"; };
+                knobs[i].updateText();
+            }
         }
-        setSize(800, 440);
+        setWantsKeyboardFocus(true);
+        setSize(900, 540);
+        if (p.length > 0) fit();
         startTimerHz(30);
     }
     void timerCallback() override { repaint(); }
 
     void resized() override {
-        int x = 20;
-        for (auto* b : { &capture, &automatic, &clear, &exportBtn }) { b->setBounds(x, 14, 130, 30); x += 140; }
-        for (int i = 0; i < 4; ++i) fxBtn[i].setBounds(20 + i * 192, 58, 184, 30);
-        for (int i = 0; i < 5; ++i) { labels[i].setBounds(40 + i * 150, 312, 120, 20); knobs[i].setBounds(40 + i * 150, 332, 120, 94); }
+        for (int i = 0; i < 8; ++i) btn[i].setBounds(170 + i * 90, 16, 84, 28);
+        for (int i = 0; i < 7; ++i) fxBtn[i].setBounds(30 + i * 120, 336, 116, 28);
+        const int kx[] = { 750, 470, 310, 70, 610 };
+        for (int i = 0; i < 5; ++i) { knobs[i].setBounds(kx[i], 388, 100, 108); labels[i].setBounds(kx[i], 498, 100, 18); }
     }
 
     void paint(Graphics& g) override {
-        g.fillAll(Colour(0xff16161d));
-        g.setColour(Colour(0xff22222d)); g.fillRoundedRectangle(wave.toFloat(), 8.0f);
-        g.setColour(Colours::white.withAlpha(0.7f));
-        const int len = p.length;
-        if (len == 0) g.drawText("Pulsa Capturar y reproduce la voz en tu DAW", wave, Justification::centred);
-        for (int x = 0; len > 0 && x < wave.getWidth(); ++x) {
-            const int a = (int) ((int64) x * len / wave.getWidth()), b = (int) ((int64) (x + 1) * len / wave.getWidth());
+        g.setGradientFill(ColourGradient(Colour(0xff3a3a45), 0, 0, Colour(0xff1d1d24), 0, 540, false));
+        g.fillAll();
+        g.setColour(Colours::white); g.setFont(FontOptions(28.0f, Font::bold));
+        g.drawText("huecoFX", 20, 14, 140, 32, Justification::centredLeft);
+        g.setColour(Colour(0xff101018)); g.fillRoundedRectangle(16.0f, 60.0f, 868.0f, 316.0f, 12.0f);
+        g.setColour(Colour(0x33000000)); g.fillRoundedRectangle(16.0f, 384.0f, 868.0f, 142.0f, 10.0f);
+        g.setFont(FontOptions(13.0f));
+        g.setColour(Colours::white.withAlpha(0.6f));
+        g.drawText(p.capturing ? "CAPTURANDO..." : "Rueda: zoom | Mayus+rueda: mover | Arrastra: pintar, mover o estirar | Supr: borrar",
+                   30, 70, 640, 20, Justification::centredLeft);
+        g.drawText(String(p.bpm.load(), 1) + " BPM", 770, 70, 100, 20, Justification::centredRight);
+        const int len = p.length, beat = p.beatLen();
+        if (len == 0) { g.drawText("Pulsa Capturar y reproduce la parte de la voz que quieras", wave, Justification::centred); return; }
+
+        Graphics::ScopedSaveState save(g);
+        g.reduceClipRegion(wave.withTop(100));
+        for (int b = (int) (viewStart / beat); b * (double) beat < viewStart + viewLen; ++b) {
+            const float x = toX(b * beat);
+            g.setColour(Colours::white.withAlpha(b % 4 == 0 ? 0.3f : 0.08f));
+            g.drawVerticalLine((int) x, 100.0f, (float) wave.getBottom());
+            if (b % 4 == 0) g.drawText(String(b / 4 + 1), (int) x + 3, 104, 40, 14, Justification::centredLeft);
+        }
+        const float thr = Decibels::decibelsToGain(p.val("sens"));
+        const bool gate = p.val("gate") > 0.5f;
+        for (int x = 0; x < wave.getWidth(); x += 2) {
+            const int a = rawSample(wave.getX() + x), b = jmin(len, rawSample(wave.getX() + x + 2));
             float peak = 0;
-            for (int i = a; i < b; i += 8) peak = jmax(peak, std::abs(p.rec[(size_t) i]));
-            const float h = jmin(1.0f, peak) * 95.0f;
-            g.drawVerticalLine(wave.getX() + x, wave.getCentreY() - h, wave.getCentreY() + h + 1);
+            for (int i = a; i < b; i += jmax(1, (b - a) / 64)) peak = jmax(peak, std::abs(p.rec[(size_t) i]));
+            const float h = jmax(1.0f, jmin(1.0f, peak) * 92.0f);
+            g.setColour(gate && peak < thr ? Colours::white.withAlpha(0.18f) : fxColours[3].interpolatedWith(fxColours[0], (float) x / wave.getWidth()));
+            g.fillRect((float) (wave.getX() + x), wave.getCentreY() - h, 1.5f, h * 2);
         }
-        for (auto& m : p.marks) {
-            g.setColour(fxColours[m.type].withAlpha(0.45f));
-            g.fillRect(Rectangle<float>::leftTopRightBottom(toX(m.start), (float) wave.getY(), toX(m.end), (float) wave.getBottom()));
+        for (int i = 0; i < (int) p.marks.size(); ++i) {
+            const auto& m = p.marks[(size_t) i];
+            auto r = Rectangle<float>::leftTopRightBottom(toX(m.start), 120.0f, toX(m.end), (float) wave.getBottom());
+            g.setColour(fxColours[m.type].withAlpha(i == sel ? 0.5f : 0.25f)); g.fillRoundedRectangle(r, 5.0f);
+            g.setColour(i == sel ? Colours::white : fxColours[m.type]); g.drawRoundedRectangle(r, 5.0f, 1.5f);
+            g.drawText(fxNames[m.type], r.reduced(4.0f).withHeight(14.0f), Justification::centredLeft);
         }
-        if (len > 0) { g.setColour(Colours::white); g.drawVerticalLine((int) toX(jmin(p.playPos.load(), len)), (float) wave.getY(), (float) wave.getBottom()); }
+        g.setColour(Colours::white); g.drawVerticalLine((int) toX(p.playPos), 100.0f, (float) wave.getBottom());
     }
 
-    // Lapiz: arrastrar pinta, clic derecho borra
+    void mouseWheelMove(const MouseEvent& e, const MouseWheelDetails& w) override {
+        if (p.length == 0) return;
+        if (e.mods.isShiftDown() || std::abs(w.deltaX) > std::abs(w.deltaY))
+            viewStart -= (w.deltaX + w.deltaY) * viewLen * 0.4;
+        else {
+            const double at = rawSample(e.x), factor = w.deltaY > 0 ? 0.8 : 1.25;
+            const double newLen = jlimit(p.sr * 0.25, p.length + p.beatLen() * 8.0, viewLen * factor);
+            viewStart = at - (at - viewStart) * newLen / viewLen; viewLen = newLen;
+        }
+        viewStart = jlimit(0.0, (double) p.length, viewStart);
+        repaint();
+    }
     void mouseDown(const MouseEvent& e) override {
-        dragFrom = -1;
+        grabKeyboardFocus(); drag = 0;
         if (! wave.contains(e.getPosition()) || p.capturing || p.length == 0) return;
-        const int s = toSample(e.x);
-        if (e.mods.isRightButtonDown()) {
-            p.marks.erase(std::remove_if(p.marks.begin(), p.marks.end(), [s](const Mark& m) { return s >= m.start && s < m.end; }), p.marks.end());
-            p.render();
-        } else { dragFrom = s; p.marks.push_back({ s, s, selected }); }
+        const int s = rawSample(e.x);
+        sel = -1;
+        for (int i = (int) p.marks.size(); --i >= 0;)
+            if (s >= p.marks[(size_t) i].start && s <= p.marks[(size_t) i].end) { sel = i; break; }
+        if (e.mods.isRightButtonDown()) { removeSelected(); return; }
+        push();
+        if (sel < 0) {
+            anchor = toSample(e.x); p.marks.push_back({ anchor, anchor, selected });
+            sel = (int) p.marks.size() - 1; drag = 1;
+        } else {
+            orig = p.marks[(size_t) sel]; anchor = s;
+            drag = std::abs(e.x - toX(orig.start)) < 8 ? 2 : std::abs(e.x - toX(orig.end)) < 8 ? 3 : 4;
+        }
     }
     void mouseDrag(const MouseEvent& e) override {
-        if (dragFrom < 0 || p.marks.empty()) return;
+        if (drag == 0 || sel < 0) return;
+        auto& m = p.marks[(size_t) sel];
         const int s = toSample(e.x);
-        p.marks.back().start = jmin(dragFrom, s); p.marks.back().end = jmax(dragFrom, s);
+        if (drag == 1) { m.start = jmin(anchor, s); m.end = jmax(anchor, s); }
+        else if (drag == 2) m.start = jmin(s, m.end - 64);
+        else if (drag == 3) m.end = jmax(s, m.start + 64);
+        else {
+            const int start = jmax(0, toSample(wave.getX() + (int) (e.getDistanceFromDragStartX() + toX(orig.start) - wave.getX())));
+            m.start = start; m.end = start + orig.end - orig.start;
+        }
     }
-    void mouseUp(const MouseEvent&) override { if (dragFrom >= 0) p.render(); dragFrom = -1; }
+    void mouseUp(const MouseEvent&) override {
+        if (drag == 0) return;
+        drag = 0;
+        if (sel >= 0 && p.marks[(size_t) sel].end - p.marks[(size_t) sel].start < 64) { p.marks.erase(p.marks.begin() + sel); sel = -1; }
+        commit();
+    }
+    bool keyPressed(const KeyPress& k) override {
+        if (k != KeyPress::deleteKey && k != KeyPress::backspaceKey) return false;
+        removeSelected(); return true;
+    }
 };
 
 AudioProcessorEditor* Proc::createEditor() { return new Editor(*this); }
